@@ -4,6 +4,10 @@ name: T3 Code contract
 # protocol or UI change is caught here before it reaches anyone's editor.
 on:
   workflow_call:
+    inputs:
+      channel:
+        type: string
+        default: nightly
   schedule:
     - cron: "17 9 * * *"
   pull_request:

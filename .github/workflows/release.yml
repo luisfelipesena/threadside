@@ -19,11 +19,17 @@ permissions:
   contents: read
 
 jobs:
-  nightly:
+  compatibility:
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [nightly, latest]
     uses: ./.github/workflows/contract.yml
+    with:
+      channel: ${{ matrix.channel }}
 
   release:
-    needs: nightly
+    needs: compatibility
     runs-on: ubuntu-latest
     permissions:
       contents: write
