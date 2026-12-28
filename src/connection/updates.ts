@@ -1,6 +1,6 @@
 import type { EnvironmentDescriptor } from "./discovery";
 
-/** T3 Code publishes every build, nightlies included, as a GitHub release; its own updaters read the same list. */
+// Older servers cannot look up their own npm channel.
 const RELEASES_URL = "https://api.github.com/repos/pingdotgg/t3code/releases?per_page=100";
 
 export interface Release {
@@ -32,17 +32,18 @@ export function newerRelease(current: string, releases: readonly Release[]): str
   if (!parse(current)) return undefined;
   const nightly = current.includes("-nightly.");
   const versions = releases
-    .filter((release) => !release.draft && (nightly ? release.tag_name.includes("-nightly.") : !release.prerelease))
+    .filter((release) => !release.draft && release.tag_name.includes("-nightly.") === nightly && (nightly || !release.prerelease))
     .map((release) => release.tag_name.replace(/^v/, ""))
     .filter((version) => parse(version));
   const newest = versions.sort(compareVersions).pop();
   return newest && compareVersions(newest, current) > 0 ? newest : undefined;
 }
 
-/** Whether the server can install an update itself (`server.updateServerWithProgress`). */
-export function canSelfUpdate(descriptor: EnvironmentDescriptor): boolean {
-  const method = descriptor.capabilities?.serverSelfUpdate;
-  return method === "desktop-managed" || method === "boot-service";
+export function updateMethod({ capabilities }: EnvironmentDescriptor): "stream" | "call" | undefined {
+  const method = capabilities?.serverSelfUpdate;
+  const desktop = method === "desktop-managed" && capabilities?.desktopAppUpdate === true;
+  if (!desktop && method !== "boot-service" && method !== "respawn") return undefined;
+  return capabilities?.serverSelfUpdateProgress === true ? "stream" : "call";
 }
 
 /** The release list, revalidated with its ETag so a check that finds nothing new costs no rate limit. */
@@ -50,7 +51,22 @@ export class ReleaseFeed {
   private etag: string | undefined;
   private releases: Release[] = [];
 
-  async fetch(): Promise<Release[]> {
+  async newer(
+    { serverVersion, capabilities }: EnvironmentDescriptor,
+    lookup: (spec: "nightly" | "latest") => Promise<{ version: string } | null>,
+  ): Promise<string | undefined> {
+    if (!parse(serverVersion)) throw new Error(`Unknown T3 Code version: ${serverVersion}`);
+    if (capabilities?.npmReleaseLookup !== true) return newerRelease(serverVersion, await this.fetch());
+    const nightly = serverVersion.includes("-nightly.");
+    const release = await lookup(nightly ? "nightly" : "latest");
+    const version = release?.version;
+    if (typeof version !== "string" || version !== version.trim() || !parse(version) || version.includes("-nightly.") !== nightly) {
+      throw new Error("The server's npm registry did not return a valid release for this channel.");
+    }
+    return compareVersions(version, serverVersion) > 0 ? version.replace(/^v/, "") : undefined;
+  }
+
+  private async fetch(): Promise<Release[]> {
     const headers: Record<string, string> = { accept: "application/vnd.github+json", "user-agent": "threadside" };
     if (this.etag) headers["if-none-match"] = this.etag;
     const response = await fetch(RELEASES_URL, { headers, signal: AbortSignal.timeout(10_000) });

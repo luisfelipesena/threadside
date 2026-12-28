@@ -5,7 +5,7 @@ import { backgroundServiceSupported, findCli, findLocalServer, resolveT3Home, ru
 import { Environment, parsePairingInput } from "./connection/environment";
 import { sidebarProjectKey } from "./connection/projectKey";
 import { isRunning, isSettled, limitResetAt, type ProjectShell, type ThreadShell } from "./connection/shell";
-import { canSelfUpdate, newerRelease, ReleaseFeed } from "./connection/updates";
+import { ReleaseFeed, updateMethod } from "./connection/updates";
 import { t3Shortcut } from "./connection/t3Keys";
 import { restoreShortcuts, takeOverShortcuts } from "./keybindings/takeover";
 import { log, redact } from "./log";
@@ -86,6 +86,7 @@ class Controller implements vscode.Disposable {
       ),
       vscode.window.registerUriHandler({ handleUri: (uri) => this.handleUri(uri) }),
       this.environment.onDidChangeStatus((status) => {
+        this.availableUpdate = undefined;
         if (status.kind === "connected") {
           this.proxy.setTarget(status.target);
           // Reload only tabs that show another server or the "not connected" page, or every tab once the
@@ -707,26 +708,36 @@ class Controller implements vscode.Disposable {
     this.runT3Shortcut(chat, "chat.new", project?.title);
   }
 
-  /** Looks for a newer T3 Code on the server's channel and offers it once per version. */
+  private async findUpdate(): Promise<string | undefined> {
+    const descriptor = this.environment.descriptor;
+    if (!descriptor) throw new Error("Not connected to T3 Code.");
+    const target = await this.releases.newer(descriptor, (spec) => this.environment.call("server.getNpmRelease", { spec }));
+    if (descriptor !== this.environment.descriptor) throw new Error("The T3 Code connection changed. Check again.");
+    this.availableUpdate = target;
+    this.updateStatus();
+    return target;
+  }
+
   private async checkForUpdate(): Promise<void> {
     const descriptor = this.environment.descriptor;
     if (!descriptor || !config().get("checkForUpdates", true)) return;
+    let target: string | undefined;
     try {
-      this.availableUpdate = newerRelease(descriptor.serverVersion, await this.releases.fetch());
+      target = await this.findUpdate();
     } catch (error) {
       log().warn(`Could not check for T3 Code updates: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
-    this.updateStatus();
     const offered = "threadside.updateOffered";
-    if (!this.availableUpdate || this.context.globalState.get(offered) === this.availableUpdate) return;
-    await this.context.globalState.update(offered, this.availableUpdate);
+    if (!target || this.context.globalState.get(offered) === target) return;
+    await this.context.globalState.update(offered, target);
+    if (descriptor !== this.environment.descriptor) return;
     const choice = await vscode.window.showInformationMessage(
-      `T3 Code ${this.availableUpdate} is available. ${descriptor.label} runs ${descriptor.serverVersion}.`,
+      `T3 Code ${target} is available. ${descriptor.label} runs ${descriptor.serverVersion}.`,
       "Update",
       "Later",
     );
-    if (choice === "Update") await vscode.commands.executeCommand("threadside.updateServer");
+    if (choice === "Update" && descriptor === this.environment.descriptor) await vscode.commands.executeCommand("threadside.updateServer");
   }
 
   /**
@@ -736,42 +747,51 @@ class Controller implements vscode.Disposable {
    */
   private async updateServer(): Promise<void> {
     const descriptor = this.environment.descriptor;
-    const target = this.availableUpdate;
     if (!descriptor) throw new Error("Not connected to T3 Code.");
+    const target = await this.findUpdate();
     if (!target) {
       void vscode.window.showInformationMessage(`T3 Code ${descriptor.serverVersion} on ${descriptor.label} is up to date.`);
       return;
     }
-    if (!canSelfUpdate(descriptor)) {
-      const channel = target.includes("-nightly.") ? " --channel nightly" : "";
-      void vscode.window.showWarningMessage(`${descriptor.label} cannot update itself. Run \`t3 update${channel} --yes\` there, then restart T3 Code.`);
+    const method = updateMethod(descriptor);
+    if (!method) {
+      void vscode.window.showWarningMessage(`Update ${descriptor.label} to T3 Code ${target} using its original installer, then restart T3 Code.`);
       return;
     }
     const running = [...this.environment.shell.threads.values()].filter(isRunning).length;
     const continues = descriptor.capabilities?.serverUpdateThreadContinuation === true;
     const detail = running && !continues ? `${running} ${running === 1 ? "thread is" : "threads are"} working and will be interrupted.` : "The chat reconnects on its own.";
     const answer = await vscode.window.showWarningMessage(`Update ${descriptor.label} to T3 Code ${target}? T3 Code restarts.`, { modal: true, detail }, "Update");
-    if (answer !== "Update") return;
+    if (answer !== "Update" || descriptor !== this.environment.descriptor) return;
     await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Updating T3 Code to ${target}` }, async (progress) => {
-      let result: { method?: string; desktopUpdateToken?: string } | undefined;
-      await this.environment
-        .stream("server.updateServerWithProgress", { targetVersion: target, ...(continues ? { continueRunningThreads: true } : {}) }, (values) => {
-          for (const event of values as Array<{ type?: string; stage?: string; result?: typeof result }>) {
-            if (event.type === "progress") progress.report({ message: event.stage === "downloading" ? "Downloading…" : "Installing…" });
-            if (event.type === "complete") result = event.result;
-          }
-        })
-        .catch((error: Error) => {
-          // Sessions paired before 0.3.5 lack the scope; a local session is reissued with it on connect.
-          if (!error.message.includes("environment:maintain")) throw error;
-          throw new Error(`This editor's session on ${descriptor.label} cannot update T3 Code. Run “T3: Connect to T3 Code…” to get a new one, then update again.`);
-        });
-      progress.report({ message: "Restarting…" });
-      // The desktop app relaunches into the new build once told to; the connection drops on the way.
-      if (result?.method === "desktop-app" && result.desktopUpdateToken) {
-        await this.environment.call("server.commitDesktopUpdate", { requestId: result.desktopUpdateToken }).catch(() => undefined);
+      if (descriptor !== this.environment.descriptor) return;
+      type Result = { method: string; desktopUpdateToken?: string };
+      const input = { targetVersion: target, ...(continues ? { continueRunningThreads: true } : {}) };
+      let result: Result | undefined;
+      try {
+        if (method === "call") {
+          result = await this.environment.call<Result>("server.updateServer", input);
+        } else {
+          await this.environment.stream("server.updateServerWithProgress", input, (values) => {
+            for (const event of values as Array<{ type: string; stage?: string; result?: Result }>) {
+              if (event.type === "progress") progress.report({ message: event.stage === "downloading" ? "Downloading…" : "Installing…" });
+              if (event.type === "complete") result = event.result;
+            }
+          });
+        }
+        if (!result) throw new Error("T3 Code did not confirm the update.");
+        progress.report({ message: "Restarting…" });
+        if (result.method === "desktop-app" && result.desktopUpdateToken && descriptor === this.environment.descriptor) {
+          await this.environment.call("server.commitDesktopUpdate", { requestId: result.desktopUpdateToken });
+        }
+      } catch (error) {
+        // A restart may close the socket before the update acknowledgement arrives.
+        if (descriptor !== this.environment.descriptor && error instanceof Error && error.message.startsWith("Connection closed (")) return;
+        if (!(error instanceof Error) || !error.message.includes("environment:maintain")) throw error;
+        throw new Error(`This editor's session on ${descriptor.label} cannot update T3 Code. Run “T3: Connect to T3 Code…” to get a new one, then update again.`);
       }
     });
+    if (descriptor !== this.environment.descriptor) return;
     this.availableUpdate = undefined;
     this.updateStatus();
   }

@@ -3,6 +3,8 @@
 // Usage: T3_URL=http://127.0.0.1:3773 T3_TOKEN=<bearer> node scripts/contract-check.mjs
 // Without T3_TOKEN it issues a short-lived token with the local `t3` CLI (T3_CLI, default `t3`).
 import { execFileSync } from "node:child_process";
+import { fetchDescriptor, parseIssued, SUPPORTED_PROTOCOL } from "../src/connection/discovery.ts";
+import { ReleaseFeed } from "../src/connection/updates.ts";
 
 const base = (process.env.T3_URL ?? "http://127.0.0.1:3773").replace(/\/+$/, "");
 const failures = [];
@@ -17,17 +19,17 @@ function token() {
   const out = execFileSync(cli, ["auth", "session", "issue", "--json", "--ttl", "10m", "--label", "threadside contract check", "--scope", "orchestration:read"], {
     encoding: "utf8",
   });
-  return JSON.parse(out.slice(out.indexOf("{"))).token;
+  return parseIssued(out).token;
 }
 
-const descriptor = await (await fetch(`${base}/.well-known/t3/environment`)).json();
-// Unmanaged servers (a plain `t3 serve`, as in CI) omit the key; canSelfUpdate reads that as "no".
+const descriptor = await fetchDescriptor(base);
+// Unmanaged servers (a plain `t3 serve`, as in CI) omit the key.
 const selfUpdate = descriptor.capabilities?.serverSelfUpdate;
 check(
   selfUpdate === undefined || ["boot-service", "respawn", "desktop-managed"].includes(selfUpdate),
   `capabilities.serverSelfUpdate is absent or a known method (${selfUpdate ?? "absent"})`,
 );
-check(descriptor.orchestrationProtocolVersion === 2, `orchestration protocol is 2 (server ${descriptor.serverVersion})`);
+check(descriptor.orchestrationProtocolVersion === SUPPORTED_PROTOCOL, `orchestration protocol is ${SUPPORTED_PROTOCOL} (server ${descriptor.serverVersion})`);
 
 const bearer = token();
 const session = await (await fetch(`${base}/api/auth/session`, { headers: { authorization: `Bearer ${bearer}` } })).json();
@@ -37,28 +39,47 @@ const ticketResponse = await fetch(`${base}/api/auth/websocket-ticket`, { method
 const { ticket } = await ticketResponse.json();
 check(ticketResponse.ok && typeof ticket === "string", "bearer tokens get WebSocket tickets");
 
-const shell = await new Promise((resolve) => {
+const lookup = descriptor.capabilities?.npmReleaseLookup === true && !descriptor.serverVersion.includes("-preview.");
+const shell = await new Promise((resolve, reject) => {
   const url = new URL("/ws", base);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.searchParams.set("orchestrationProtocol", "2");
+  url.searchParams.set("orchestrationProtocol", String(SUPPORTED_PROTOCOL));
   url.searchParams.set("clientSurface", "web");
   url.searchParams.set("wsTicket", ticket);
   const socket = new WebSocket(url);
-  const timer = setTimeout(() => {
-    socket.close();
-    resolve(undefined);
-  }, 15_000);
-  socket.onopen = () => socket.send(JSON.stringify({ _tag: "Request", id: "1", tag: "orchestration.subscribeShell", payload: {}, headers: [] }));
-  socket.onmessage = (event) => {
-    const message = JSON.parse(String(event.data));
-    if (message._tag !== "Chunk") return;
-    const snapshot = message.values.find((value) => value.kind === "snapshot")?.snapshot;
-    if (!snapshot) return;
+  const timer = setTimeout(() => finish(new Error("Timed out checking T3 Code RPCs.")), 30_000);
+  let snapshot;
+  function finish(error) {
     clearTimeout(timer);
     socket.close();
-    resolve(snapshot);
+    if (error) reject(error);
+    else resolve(snapshot);
+  }
+  function request(id, tag, payload) {
+    socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
+  }
+  let release;
+  socket.onopen = () => request("1", "orchestration.subscribeShell", {});
+  socket.onmessage = (event) => {
+    const message = JSON.parse(String(event.data));
+    if (message.requestId === "2" && message._tag === "Exit") {
+      if (message.exit._tag !== "Success") return finish(new Error("server.getNpmRelease failed."));
+      release(message.exit.value);
+      return;
+    }
+    if (message._tag !== "Chunk" || snapshot) return;
+    snapshot = message.values.find((value) => value.kind === "snapshot")?.snapshot;
+    if (!snapshot) return;
+    if (!lookup) return finish();
+    new ReleaseFeed().newer(descriptor, (spec) => new Promise((resolveRelease) => {
+      release = resolveRelease;
+      request("2", "server.getNpmRelease", { spec });
+    })).then(() => {
+      check(true, "server.getNpmRelease returns a version on this channel");
+      finish();
+    }, finish);
   };
-  socket.onerror = () => resolve(undefined);
+  socket.onerror = () => finish(new Error("T3 Code WebSocket failed."));
 });
 check(Boolean(shell), "orchestration.subscribeShell streams a snapshot");
 if (shell) {
