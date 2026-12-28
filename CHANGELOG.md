@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.2
+
+- Threadside checks the server's own npm registry for new builds on the same channel. Older servers still use GitHub releases.
+- **Update T3 Code** checks again before it offers to restart. It uses the update method the server supports and cancels if you switch servers.
+- New Threadside versions go to Open VSX after the build, tests and T3 Code Nightly compatibility check pass.
+
 ## 0.6.1
 
 - A shortcut T3 Code does not use now reaches the editor from inside the chat, so your `keybindings.json` applies there as everywhere else: any command, its `when` clause, and in Remote-SSH windows too (for example ⇧⌘I bound to `workbench.action.toggleMaximizedAuxiliaryBar`). Before, only `threadside.chatShortcuts` and, in local windows only, rules for `threadside.*` commands did; that keybindings.json reader is gone. T3 Code's own shortcuts, text editing keys and ⌥ alone stay in the chat.
