@@ -40,3 +40,16 @@ jobs:
       - name: Server log
         if: failure()
         run: tail -n 200 "$RUNNER_TEMP/t3.log"
+
+  distribution:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the public Open VSX version
+        run: |
+          expected=$(jq -er .version package.json)
+          published=$(curl -fsS --retry 3 https://open-vsx.org/api/luisfelipesena/threadside/latest | jq -er .version)
+          echo "Threadside on main: $expected, on Open VSX: $published"
+          test "$expected" = "$published"
